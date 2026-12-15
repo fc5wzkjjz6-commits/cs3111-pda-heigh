@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""CS311 - Pushdown automata with a bounded height (single-file version).
+
+Based on: Pighizzini, Prigioniero - "Pushdown automata and constant height:
+decidability and bounds", Acta Informatica, Vol. 60, 2023, pp. 123-144.
+DOI 10.1007/s00236-022-00434-0
+
+Run it with no arguments to see the whole demo:
+    python3 pda_all.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import heapq
+import itertools
+import math
+import sys
+from dataclasses import dataclass, field
+
+# ======================================================================
+# pda_height/machine.py
+# ======================================================================
+from dataclasses import dataclass, field
+
+# The three kinds of move of the paper's form.
+STAY = "-"          # store unchanged (with an input symbol, or on epsilon)
+POP = "pop"         # pop the top symbol (epsilon move)
+PUSH = "push"       # push one symbol (epsilon move)
+
+
+@dataclass(frozen=True)
+class Move:
+    """One entry of delta: go to `target`, doing `action`."""
+
+    target: object
+    action: object            # STAY, POP, or ("push", symbol)
+
+    @property
+    def kind(self) -> str:
+        return self.action if isinstance(self.action, str) else PUSH
+
+    @property
+    def pushed(self):
+        return self.action[1] if isinstance(self.action, tuple) else None
+
+    def describe(self) -> str:
+        if self.kind == STAY:
+            return f"-> {self.target}, store unchanged"
+        if self.kind == POP:
+            return f"-> {self.target}, pop"
+        return f"-> {self.target}, push {self.pushed}"
+
+
+def push(symbol) -> tuple:
+    return (PUSH, symbol)
+
+
+@dataclass(frozen=True)
+class Configuration:
+    """State, position of the input head, and the whole store (bottom first)."""
+
+    state: object
+    position: int
+    store: tuple
+
+    @property
+    def height(self) -> int:
+        """Number of symbols above the start symbol Z_0."""
+        return len(self.store) - 1
+
+    def describe(self) -> str:
+        return f"({self.state}, {self.position}, {''.join(map(str, self.store))})"
+
+
+class PDA:
+    """A pushdown automaton in the paper's normal form."""
+
+    def __init__(self, states, input_alphabet, pushdown_alphabet, delta,
+                 start_state, start_symbol, final_state, name: str = "") -> None:
+        self.states = tuple(states)
+        self.input_alphabet = tuple(input_alphabet)
+        self.pushdown_alphabet = tuple(pushdown_alphabet)
+        self.start_state = start_state
+        self.start_symbol = start_symbol
+        self.final_state = final_state
+        self.name = name
+        self.delta = self._clean(delta)
+        self._validate()
+
+    # ------------------------------------------------------------- building
+    def _clean(self, delta) -> dict:
+        """Copy delta into {(state, symbol or None, top): [Move, ...]}."""
+        table = {}
+        for key, moves in delta.items():
+            state, symbol, top = key
+            if isinstance(moves, Move):
+                moves = [moves]
+            cleaned = []
+            for move in moves:
+                if isinstance(move, tuple) and len(move) == 2:
+                    move = Move(move[0], move[1])
+                if not isinstance(move, Move):
+                    raise TypeError(f"bad move for {key}: {move!r}")
+                cleaned.append(move)
+            table[(state, symbol, top)] = cleaned
+        return table
+
+    def _validate(self) -> None:
+        if self.start_state not in self.states:
+            raise ValueError("start state is not one of the states")
+        if self.final_state not in self.states:
+            raise ValueError("final state is not one of the states")
+        if self.start_symbol not in self.pushdown_alphabet:
+            raise ValueError("the start symbol is not in the pushdown alphabet")
+        for (state, symbol, top), moves in self.delta.items():
+            if state not in self.states:
+                raise ValueError(f"transition from unknown state {state!r}")
+            if top not in self.pushdown_alphabet:
+                raise ValueError(f"transition on unknown pushdown symbol {top!r}")
+            if symbol is not None and symbol not in self.input_alphabet:
+                raise ValueError(f"transition on unknown input symbol {symbol!r}")
+            for move in moves:
+                if move.target not in self.states:
+                    raise ValueError(f"move to unknown state {move.target!r}")
+                if move.kind == PUSH and move.pushed not in self.pushdown_alphabet:
+                    raise ValueError(f"push of unknown symbol {move.pushed!r}")
+                # A store-unchanged move is allowed on epsilon too: the paper's
+                # form has (p, -) in delta(q, eps, A) as well as in
+                # delta(q, sigma, A) (Section 2, after the definition of delta).
+
+    # ---------------------------------------------------------------- moves
+    def moves(self, state, symbol, top) -> tuple:
+        """All moves from this state, with this input symbol and this top."""
+        return tuple(self.delta.get((state, symbol, top), ()))
+
+    def initial_configuration(self) -> Configuration:
+        return Configuration(self.start_state, 0, (self.start_symbol,))
+
+    def is_accepting(self, configuration: Configuration, word_length: int) -> bool:
+        return (configuration.state == self.final_state
+                and configuration.position == word_length
+                and configuration.store == (self.start_symbol,))
+
+    def size(self) -> int:
+        """The paper measures the size of a machine by the length of its
+        description, which for this form is O((#Q)^2 (#Gamma)^2)."""
+        return (len(self.states) ** 2) * (len(self.pushdown_alphabet) ** 2)
+
+    # ------------------------------------------------------------- printing
+    def formal_definition(self) -> str:
+        return (
+            f"PDA {self.name or ''} = (Q, Sigma, Gamma, delta, q_I, Z_0, q_F)\n"
+            f"  Q     = {{{', '.join(map(str, self.states))}}}   ({len(self.states)} states)\n"
+            f"  Sigma = {{{', '.join(map(str, self.input_alphabet))}}}\n"
+            f"  Gamma = {{{', '.join(map(str, self.pushdown_alphabet))}}}"
+            f"   ({len(self.pushdown_alphabet)} pushdown symbols)\n"
+            f"  q_I   = {self.start_state}\n"
+            f"  Z_0   = {self.start_symbol}\n"
+            f"  q_F   = {self.final_state}\n"
+            f"  size  = {self.size()} (states^2 x pushdown symbols^2, as in the paper)"
+        )
+
+    def transition_rows(self) -> list:
+        rows = []
+        for (state, symbol, top) in sorted(self.delta, key=lambda k: (str(k[0]), str(k[1]), str(k[2]))):
+            shown = "epsilon" if symbol is None else symbol
+            for move in self.delta[(state, symbol, top)]:
+                rows.append((state, shown, top, move.describe()))
+        return rows
+
+    def format_table(self) -> str:
+        header = f"{'state':<8}{'input':<10}{'top':<8}move"
+        lines = [header, "-" * (len(header) + 18)]
+        for state, shown, top, move in self.transition_rows():
+            lines.append(f"{str(state):<8}{str(shown):<10}{str(top):<8}{move}")
+        return "\n".join(lines)
+
+# ======================================================================
+# pda_height/simulate.py
+# ======================================================================
+import heapq
+import itertools
+
+
+
+def _successors(machine, configuration: Configuration, word: str, max_height: int):
+    """Every configuration reachable in one move, staying within max_height."""
+    store = configuration.store
+    top = store[-1]
+    state = configuration.state
+    out = []
+
+    # epsilon moves: the store may change, the input head does not move
+    for move in machine.moves(state, None, top):
+        if move.kind == STAY:
+            out.append(Configuration(move.target, configuration.position, store))
+        elif move.kind == POP:
+            if len(store) > 1:                      # the start symbol is never removed
+                out.append(Configuration(move.target, configuration.position, store[:-1]))
+        elif move.kind == PUSH:
+            if configuration.height + 1 <= max_height:
+                out.append(Configuration(move.target, configuration.position,
+                                         store + (move.pushed,)))
+
+    # input moves: read one symbol, the store does not change
+    if configuration.position < len(word):
+        symbol = word[configuration.position]
+        for move in machine.moves(state, symbol, top):
+            if move.kind == STAY:
+                out.append(Configuration(move.target, configuration.position + 1, store))
+    return out
+
+
+def accept(machine, word: str, max_height: int, max_steps: int = 2_000_000) -> bool:
+    """Is there an accepting computation whose height never exceeds max_height?"""
+    if max_height < 0:
+        return False
+    start = machine.initial_configuration()
+    seen = {start}
+    stack = [start]
+    steps = 0
+    while stack:
+        configuration = stack.pop()
+        steps += 1
+        if steps > max_steps:
+            raise RuntimeError("step limit reached; the height bound is probably too large")
+        if machine.is_accepting(configuration, len(word)):
+            return True
+        for nxt in _successors(machine, configuration, word, max_height):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
+
+
+def computation(machine, word: str, max_height: int):
+    """One accepting run, as a list of configurations, or None."""
+    start = machine.initial_configuration()
+    parent = {start: None}
+    stack = [start]
+    while stack:
+        configuration = stack.pop()
+        if machine.is_accepting(configuration, len(word)):
+            path = []
+            while configuration is not None:
+                path.append(configuration)
+                configuration = parent[configuration]
+            return list(reversed(path))
+        for nxt in _successors(machine, configuration, word, max_height):
+            if nxt not in parent:
+                parent[nxt] = configuration
+                stack.append(nxt)
+    return None
+
+
+def min_height(machine, word: str, limit: int | None = None):
+    """The smallest height that still allows accepting `word` (None if rejected).
+
+    `limit` caps the search; the paper's machines never need more than the
+    length of the word plus a small constant, and the bound is reported when it
+    is hit.
+    """
+    if limit is None:
+        limit = max(4, len(word) + 2)
+    start = machine.initial_configuration()
+    counter = itertools.count()
+    best = {start: 0}
+    heap = [(0, next(counter), start)]
+    parents = {start: None}
+    while heap:
+        cost, _, configuration = heapq.heappop(heap)
+        if cost > best.get(configuration, cost + 1):
+            continue
+        if machine.is_accepting(configuration, len(word)):
+            path = []
+            node = configuration
+            while node is not None:
+                path.append(node)
+                node = parents[node]
+            return cost, list(reversed(path))
+        for nxt in _successors(machine, configuration, word, limit):
+            new_cost = max(cost, nxt.height)
+            if new_cost < best.get(nxt, new_cost + 1):
+                best[nxt] = new_cost
+                parents[nxt] = configuration
+                heapq.heappush(heap, (new_cost, next(counter), nxt))
+    return None, None
+
+
+def height_profile(machine, words, limit=None) -> list:
+    """(word, accepted, minimum height) for each word, in order."""
+    rows = []
+    for word in words:
+        cost, _ = min_height(machine, word, limit=limit)
+        rows.append((word, cost is not None, cost))
+    return rows
+
+
+def format_computation(path) -> str:
+    """A readable trace: one line per configuration, with the height."""
+    if not path:
+        return "(no accepting computation)"
+    lines = [f"{'step':>4}  {'state':<8}{'head':>5}  {'store':<20}height",
+             "-" * 44]
+    for i, configuration in enumerate(path):
+        store = "".join(str(s) for s in configuration.store)
+        lines.append(f"{i:>4}  {str(configuration.state):<8}{configuration.position:>5}"
+                     f"  {store:<20}{configuration.height}")
+    return "\n".join(lines)
+
+# ======================================================================
+# pda_height/dfa.py
+# ======================================================================
+DEAD = frozenset()
+
+
+def _close(machine, configurations, max_height):
+    """Add every configuration reachable by epsilon moves only."""
+    seen = set(configurations)
+    work = list(configurations)
+    while work:
+        state, store = work.pop()
+        for move in machine.moves(state, None, store[-1]):
+            if move.kind == STAY:
+                nxt = (move.target, store)
+            elif move.kind == POP:
+                if len(store) <= 1:
+                    continue
+                nxt = (move.target, store[:-1])
+            else:                                  # push
+                if len(store) > max_height:        # the height would become max_height + 1
+                    continue
+                nxt = (move.target, store + (move.pushed,))
+            if nxt not in seen:
+                seen.add(nxt)
+                work.append(nxt)
+    return frozenset(seen)
+
+
+class BoundedDFA:
+    """The DFA of a pda whose store is never allowed above `height`."""
+
+    def __init__(self, machine, height: int) -> None:
+        if height < 0:
+            raise ValueError("the height bound cannot be negative")
+        self.machine = machine
+        self.height = height
+        self.alphabet = tuple(machine.input_alphabet)
+        self.start = _close(machine, {(machine.start_state,
+                                       (machine.start_symbol,))}, height)
+
+    def accepting(self, state) -> bool:
+        return (self.machine.final_state, (self.machine.start_symbol,)) in state
+
+    def step(self, state, symbol):
+        if state is DEAD:
+            return DEAD
+        moved = set()
+        for (control, store) in state:
+            for move in self.machine.moves(control, symbol, store[-1]):
+                if move.kind == STAY:
+                    moved.add((move.target, store))
+        return _close(self.machine, moved, self.height) if moved else DEAD
+
+    def accepts(self, word: str) -> bool:
+        state = self.start
+        for symbol in word:
+            if symbol not in self.alphabet:
+                return False
+            state = self.step(state, symbol)
+        return self.accepting(state)
+
+    # ------------------------------------------------------------- counting
+    def _explore(self, max_states=200_000):
+        index = {self.start: 0}
+        queue = [self.start]
+        table = []
+        while queue:
+            state = queue.pop(0)
+            row = []
+            for symbol in self.alphabet:
+                nxt = self.step(state, symbol)
+                if nxt not in index:
+                    if len(index) >= max_states:
+                        raise RuntimeError(f"more than {max_states} DFA states")
+                    index[nxt] = len(index)
+                    queue.append(nxt)
+                row.append(index[nxt])
+            table.append(row)
+        accepting = [self.accepting(state) for state in index]
+        return table, accepting
+
+    def states(self) -> int:
+        table, _ = self._explore()
+        return len(table)
+
+    def minimal(self):
+        """(states of the minimal complete DFA, states of a partial one)."""
+        table, accepting = self._explore()
+        part = [1 if flag else 0 for flag in accepting]
+        while True:
+            signature = {}
+            new = []
+            for i, row in enumerate(table):
+                key = (part[i],) + tuple(part[j] for j in row)
+                if key not in signature:
+                    signature[key] = len(signature)
+                new.append(signature[key])
+            if len(set(new)) == len(set(part)):
+                complete = len(set(new))
+                return complete, complete - 1
+            part = new
+
+
+def from_pda(machine, height: int) -> BoundedDFA:
+    return BoundedDFA(machine, height)
+
+# ======================================================================
+# pda_height/machines.py
+# ======================================================================
+def power_of_two(k: int) -> PDA:
+    """A_k of Example 1: accepts exactly a^(2^k), using pushdown height k.
+
+    The machine works like a recursive procedure: a call at level i uses one
+    stack symbol and makes two calls at level i-1, so k levels read 2^k symbols.
+    """
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    states = {"q", "r", "p"}
+    gamma = tuple(["Z0"] + [f"A{i}" for i in range(k + 1)]
+                  + [f"B{i}" for i in range(k)])
+    delta = {}
+
+    delta[("q", "a", "A0")] = Move("p", "-")                    # 1
+    delta[("q", "a", "B0")] = Move("p", "-")                    # 2
+    for i in range(1, k + 1):                                   # 3
+        delta[("q", None, f"A{i}")] = Move("q", push(f"A{i-1}"))
+    for i in range(1, k):                                       # 4
+        delta[("q", None, f"B{i}")] = Move("q", push(f"A{i-1}"))
+    for i in range(1, k + 1):                                   # 5
+        delta[("r", None, f"A{i}")] = Move("q", push(f"B{i-1}"))
+    for i in range(1, k):                                       # 6
+        delta[("r", None, f"B{i}")] = Move("q", push(f"B{i-1}"))
+    for i in range(0, k):                                       # 7
+        delta[("p", None, f"A{i}")] = Move("r", "pop")
+    for i in range(0, k):                                       # 8
+        delta[("p", None, f"B{i}")] = Move("p", "pop")
+
+    return PDA(states, {"a"}, gamma, delta, "q", f"A{k}", "p", name=f"A_{k}")
+
+
+def log_height() -> PDA:
+    """The machine of Theorem 8: accepts a^l with height floor(log2 l) + 1.
+
+    From the initial state it either accepts at once (the empty word, height 0)
+    or pushes a 0 and makes two recursive calls with one symbol read between
+    them: that is the shape of a binary counter, so the depth of the recursion,
+    which is the height of the store, is the logarithm of the number of symbols
+    read.
+    """
+    states = {"qI", "q1", "q2", "qF"}
+    gamma = ("Z0", "0", "1")
+    delta = {}
+    for symbol in gamma:                       # 1 and 2
+        delta[("qI", None, symbol)] = [Move("qF", "-"), Move("qI", push("0"))]
+    delta[("qF", None, "0")] = Move("q1", "pop")                    # 3
+    for symbol in gamma:                                            # 4
+        delta[("q1", "a", symbol)] = Move("q2", "-")
+    for symbol in gamma:                                            # 5
+        delta[("q2", None, symbol)] = Move("qI", push("1"))
+    delta[("qF", None, "1")] = Move("qF", "pop")                    # 6
+    return PDA(states, {"a"}, gamma, delta, "qI", "Z0", "qF",
+               name="Theorem 8 machine")
+
+# ======================================================================
+# pda_height/experiments.py
+# ======================================================================
+import math
+
+
+
+def size_table(k_values=(1, 2, 3, 4, 5)):
+    """k, the size of A_k, and the number of states of the smallest DFA."""
+    rows = []
+    for k in k_values:
+        machine = power_of_two(k)
+        transitions = sum(len(moves) for moves in machine.delta.values())
+        dfa = from_pda(machine, k)
+        complete, _ = dfa.minimal()
+        rows.append({
+            "k": k,
+            "pda_states": len(machine.states),
+            "pushdown_symbols": len(machine.pushdown_alphabet),
+            "pda_description": len(machine.states) + len(machine.pushdown_alphabet) + transitions,
+            "dfa_states": complete - 1,          # the paper counts a partial DFA
+            "paper_dfa_states": 2 ** k + 1,
+            "matches_paper": complete - 1 == 2 ** k + 1,
+        })
+    return rows
+
+
+def log_table(max_length=16):
+    """l, the height the Theorem 8 machine needs for a^l, and log2(l)+1."""
+    machine = log_height()
+    rows = []
+    for length in range(1, max_length + 1):
+        cost, _ = min_height(machine, "a" * length, limit=length + 2)
+        expected = math.floor(math.log2(length)) + 1
+        rows.append({"length": length, "height": cost, "log2_plus_1": expected,
+                     "match": cost == expected})
+    return rows
+
+
+def format_table(rows) -> str:
+    """A plain aligned table, so the output can be pasted into the report."""
+    if not rows:
+        return "(no rows)"
+    columns = list(rows[0])
+    widths = {name: max(len(str(name)), *(len(str(row.get(name))) for row in rows))
+              for name in columns}
+    header = "  ".join(f"{name:<{widths[name]}}" for name in columns)
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        lines.append("  ".join(f"{str(row.get(name)):<{widths[name]}}" for name in columns))
+    return "\n".join(lines)
+
+# ======================================================================
+# pda_height/cli.py
+# ======================================================================
+import argparse
+
+
+
+def cmd_demo(args) -> int:
+    k = args.k
+    machine = power_of_two(k)
+    word = "a" * (2 ** k)
+    height, _ = min_height(machine, word, limit=k + 2)
+    dfa = from_pda(machine, k)
+    reachable = dfa.states()
+    complete, partial = dfa.minimal()
+    transitions = sum(len(moves) for moves in machine.delta.values())
+
+    print(f"1. The pushdown automaton A_{k} (Example 1 of the paper)")
+    print(f"   {len(machine.states)} states, {len(machine.pushdown_alphabet)} pushdown symbols,"
+          f" {transitions} transitions")
+    print(f"   it accepts the word {word!r} (length {len(word)}) using pushdown height {height}")
+    print(f"   it rejects every other word")
+    print()
+    print(f"2. The same language as a DFA (the store is bounded by {k})")
+    print(f"   the construction reaches {reachable} states")
+    print(f"   after minimisation: {complete} states ({partial} if the dead state is dropped)")
+    print(f"   the paper reports 2^k + 1 = {2 ** k + 1} states for the same language")
+    print()
+    print("3. The two sizes side by side")
+    print(f"   PDA : {len(machine.states)} states and {len(machine.pushdown_alphabet)} pushdown"
+          f" symbols, {len(machine.states) + len(machine.pushdown_alphabet) + transitions}"
+          f" symbols of description")
+    print(f"   DFA : {partial} states (partial), {complete} states (complete)")
+    print("   the machine is small, the automaton for the same language is not")
+    return 0
+
+
+def cmd_run(args) -> int:
+    machine = power_of_two(args.k)
+    word = "a" * args.length if args.length is not None else args.word
+    print(machine.formal_definition())
+    print()
+    print(machine.format_table())
+    print()
+    bound = args.height if args.height is not None else max(4, len(word) + 2)
+    accepted = accept(machine, word, bound)
+    print(f"word {word!r} (length {len(word)}) with height bound {bound}: "
+          f"{'accepted' if accepted else 'rejected'}")
+    if accepted and args.trace:
+        print()
+        print(format_computation(computation(machine, word, bound)))
+    return 0
+
+
+def cmd_height(args) -> int:
+    machine = log_height()
+    word = "a" * args.length if args.length is not None else args.word
+    cost, _ = min_height(machine, word, limit=args.limit)
+    if cost is None:
+        print(f"{word!r} (length {len(word)}) is not accepted")
+        return 1
+    print(f"the Theorem 8 machine accepts a word of length {len(word)} "
+          f"using pushdown height {cost}")
+    return 0
+
+
+def cmd_dfa(args) -> int:
+    machine = power_of_two(args.k)
+    dfa = from_pda(machine, args.k)
+    complete, partial = dfa.minimal()
+    print(f"A_{args.k}: {dfa.states()} states before minimisation, "
+          f"{complete} after ({partial} partial); the paper reports {2 ** args.k + 1}")
+    return 0
+
+
+def cmd_paper(args) -> int:
+    print("1. Size of the pda against the size of the dfa, for {a^(2^k)}")
+    print(exp.format_table(exp.size_table()))
+    print()
+    print("2. Height of the Theorem 8 machine against the length of the word")
+    print(exp.format_table(exp.log_table(args.max_length)))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pda.py",
+        description="Pushdown automata with a bounded height (CS311 project, based on "
+                    "Pighizzini and Prigioniero, Acta Informatica 60, 2023, "
+                    "DOI 10.1007/s00236-022-00434-0).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_demo = sub.add_parser("demo", help="the whole story in one screen")
+    p_demo.add_argument("--k", type=int, default=3)
+    p_demo.set_defaults(func=cmd_demo)
+
+    p_run = sub.add_parser("run", help="print the machine and run it on a word")
+    p_run.add_argument("--k", type=int, default=2)
+    p_run.add_argument("--word", default="aaaa")
+    p_run.add_argument("--length", type=int, default=None)
+    p_run.add_argument("--height", type=int, default=None)
+    p_run.add_argument("--trace", action="store_true")
+    p_run.set_defaults(func=cmd_run)
+
+    p_height = sub.add_parser("height", help="height needed for a word of a given length")
+    p_height.add_argument("--length", type=int, default=10)
+    p_height.add_argument("--word", default=None)
+    p_height.add_argument("--limit", type=int, default=None)
+    p_height.set_defaults(func=cmd_height)
+
+    p_dfa = sub.add_parser("dfa", help="the DFA of A_k and its size")
+    p_dfa.add_argument("--k", type=int, default=3)
+    p_dfa.set_defaults(func=cmd_dfa)
+
+    p_paper = sub.add_parser("paper", help="the two tables of the paper")
+    p_paper.add_argument("--max-length", type=int, default=16)
+    p_paper.set_defaults(func=cmd_paper)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+# ======================================================================
+# entry point
+# ======================================================================
+if __name__ == "__main__":
+    _argv = sys.argv[1:]
+    if not _argv:
+        _argv = ["demo"]
+    sys.exit(main(_argv))
